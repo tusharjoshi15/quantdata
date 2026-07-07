@@ -1,0 +1,383 @@
+====================================================
+STAGE 2 — FEATURE ENGINEERING (Greeks + GEX/DEX/VEX)
+====================================================
+Progress: 5 / 5 files complete
+
+Order of files:
+1. greeks_calc.py        (calculates delta, gamma, vega using py_vollib)
+2. load_raw_data.py       (pulls stored options_raw rows from TimescaleDB)
+3. compute_exposures.py   (calculates GEX, DEX, VEX per strike/ticker)
+4. features_db_setup.py   (creates options_features table)
+5. store_features.py      (writes final features to DB)
+
+====================================================
+FILE 1: greeks_calc.py
+====================================================
+Purpose: yfinance doesn't give Greeks directly, so we calculate them
+ourselves using Black-Scholes via py_vollib.
+
+----------------------------------------------------
+CODE:
+----------------------------------------------------
+
+# greeks_calc.py
+
+from py_vollib.black_scholes.greeks.analytical import delta, gamma, vega
+from py_vollib.black_scholes.implied_volatility import implied_volatility
+import math
+from datetime import datetime
+
+
+RISK_FREE_RATE = 0.05  # approximate, adjust later if needed
+
+
+def calculate_time_to_expiry(expiration_date_str):
+    """
+    Converts expiration date string to time-to-expiry in years.
+    """
+    exp_date = datetime.strptime(expiration_date_str, "%Y-%m-%d")
+    today = datetime.utcnow()
+    days_to_expiry = (exp_date - today).days
+    return max(days_to_expiry, 1) / 365.0
+
+
+def calculate_greeks(row):
+    """
+    Takes a single row (dict-like) with: spot_price, strike, impliedVolatility,
+    expiration, option_type. Returns delta, gamma, vega.
+    """
+    try:
+        S = row["spot_price"]
+        K = row["strike"]
+        sigma = row["impliedvolatility"]
+        T = calculate_time_to_expiry(row["expiration"])
+        flag = "c" if row["option_type"] == "call" else "p"
+
+        if sigma is None or sigma <= 0 or T <= 0:
+            return None, None, None
+
+        d = delta(flag, S, K, T, RISK_FREE_RATE, sigma)
+        g = gamma(flag, S, K, T, RISK_FREE_RATE, sigma)
+        v = vega(flag, S, K, T, RISK_FREE_RATE, sigma)
+
+        return d, g, v
+    except Exception as e:
+        print(f"[ERROR] Greeks calculation failed: {e}")
+        return None, None, None
+
+
+def add_greeks_to_dataframe(df):
+    """
+    Applies calculate_greeks() to every row in the DataFrame.
+    Adds delta, gamma, vega columns.
+    """
+    deltas, gammas, vegas = [], [], []
+
+    for _, row in df.iterrows():
+        d, g, v = calculate_greeks(row)
+        deltas.append(d)
+        gammas.append(g)
+        vegas.append(v)
+
+    df["delta"] = deltas
+    df["gamma"] = gammas
+    df["vega"] = vegas
+
+    return df
+
+----------------------------------------------------
+NOTES:
+----------------------------------------------------
+- Requires: pip install py_vollib
+- RISK_FREE_RATE is a rough estimate — can refine later using treasury yield.
+- Rows with missing/invalid IV are skipped (None values) rather than crashing.
+- FIX APPLIED: PostgreSQL lowercases unquoted column names on storage, so
+  "impliedVolatility" becomes "impliedvolatility" in the database. All
+  column references here use lowercase to match what's actually in the DB.
+
+
+====================================================
+FILE 2: load_raw_data.py
+====================================================
+Purpose: Pull previously stored data from options_raw table in TimescaleDB
+so we can compute features on it.
+
+----------------------------------------------------
+CODE:
+----------------------------------------------------
+
+# load_raw_data.py
+
+import psycopg2
+import pandas as pd
+from config import DB_CONFIG, RAW_TABLE_NAME
+
+
+def load_latest_raw_data(ticker=None):
+    """
+    Loads the most recent batch of raw options data from the database.
+    If ticker is specified, filters to that ticker only.
+    """
+    conn = psycopg2.connect(**DB_CONFIG)
+
+    query = f"SELECT * FROM {RAW_TABLE_NAME}"
+    if ticker:
+        query += f" WHERE ticker = '{ticker}'"
+    query += " ORDER BY fetched_at DESC;"
+
+    df = pd.read_sql(query, conn)
+    conn.close()
+
+    return df
+
+
+if __name__ == "__main__":
+    df = load_latest_raw_data()
+    print(f"[INFO] Loaded {len(df)} rows from {RAW_TABLE_NAME}")
+    print(df.head())
+
+----------------------------------------------------
+NOTES:
+----------------------------------------------------
+- Requires: pip install pandas (already installed)
+- pd.read_sql needs psycopg2 (already installed in Stage 1)
+- Ticker filter lets us process one company at a time if needed.
+
+
+====================================================
+FILE 3: compute_exposures.py
+====================================================
+Purpose: Calculate GEX (Gamma Exposure), DEX (Delta Exposure), and
+VEX (Vega Exposure) per ticker/expiration, using the Greeks calculated
+in greeks_calc.py.
+
+----------------------------------------------------
+CODE:
+----------------------------------------------------
+
+# compute_exposures.py
+
+import pandas as pd
+
+
+def compute_row_exposures(df):
+    """
+    Computes per-row GEX, DEX, VEX using standard formulas.
+    Formulas (approximate, standard retail-quant convention):
+        GEX = gamma * openInterest * 100 * spot_price^2 * 0.01
+        DEX = delta * openInterest * 100 * spot_price
+        VEX = vega  * openInterest * 100
+    Put contracts get their exposure sign flipped (dealer perspective).
+    """
+    df = df.copy()
+
+    sign = df["option_type"].apply(lambda x: 1 if x == "call" else -1)
+
+    df["GEX"] = (
+        df["gamma"].fillna(0)
+        * df["openinterest"].fillna(0)
+        * 100
+        * (df["spot_price"] ** 2)
+        * 0.01
+        * sign
+    )
+
+    df["DEX"] = (
+        df["delta"].fillna(0)
+        * df["openinterest"].fillna(0)
+        * 100
+        * df["spot_price"]
+        * sign
+    )
+
+    df["VEX"] = (
+        df["vega"].fillna(0)
+        * df["openinterest"].fillna(0)
+        * 100
+        * sign
+    )
+
+    return df
+
+
+def aggregate_exposures(df):
+    """
+    Aggregates GEX/DEX/VEX at the ticker + expiration level
+    (summed across all strikes).
+    """
+    grouped = df.groupby(["ticker", "expiration"]).agg(
+        total_GEX=("GEX", "sum"),
+        total_DEX=("DEX", "sum"),
+        total_VEX=("VEX", "sum"),
+        spot_price=("spot_price", "first"),
+        fetched_at=("fetched_at", "max")
+    ).reset_index()
+
+    return grouped
+
+
+if __name__ == "__main__":
+    from load_raw_data import load_latest_raw_data
+    from greeks_calc import add_greeks_to_dataframe
+
+    raw_df = load_latest_raw_data()
+    with_greeks = add_greeks_to_dataframe(raw_df)
+    with_exposures = compute_row_exposures(with_greeks)
+    summary = aggregate_exposures(with_exposures)
+
+    print(summary.head())
+
+----------------------------------------------------
+NOTES:
+----------------------------------------------------
+- These are simplified retail-style formulas, close to what most public
+  dashboards use, not exact institutional models — good enough for testing.
+- Put sign convention: puts typically flip dealer exposure direction, this
+  is a common approximation used across the retail options-flow community.
+- Once QuantData API is active, this whole file gets replaced by their
+  pre-calculated GEX/DEX/VEX fields.
+- FIX APPLIED: uses "openinterest" (lowercase) since PostgreSQL stores
+  column names in lowercase unless explicitly quoted at creation time.
+
+
+====================================================
+FILE 4: features_db_setup.py
+====================================================
+Purpose: One-time script to create the options_features table
+where aggregated GEX/DEX/VEX results are stored.
+
+----------------------------------------------------
+CODE:
+----------------------------------------------------
+
+# features_db_setup.py
+
+import psycopg2
+from config import DB_CONFIG, FEATURES_TABLE_NAME
+
+
+CREATE_FEATURES_TABLE_SQL = f"""
+CREATE TABLE IF NOT EXISTS {FEATURES_TABLE_NAME} (
+    id SERIAL,
+    ticker TEXT NOT NULL,
+    expiration DATE NOT NULL,
+    total_GEX NUMERIC,
+    total_DEX NUMERIC,
+    total_VEX NUMERIC,
+    spot_price NUMERIC,
+    fetched_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (id, fetched_at)
+);
+"""
+
+CREATE_UNIQUE_INDEX_SQL = f"""
+CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_feature_row
+ON {FEATURES_TABLE_NAME} (ticker, expiration, fetched_at);
+"""
+
+
+def setup_features_database():
+    conn = psycopg2.connect(**DB_CONFIG)
+    conn.autocommit = True
+    cursor = conn.cursor()
+
+    print("[INFO] Creating features table if not exists...")
+    cursor.execute(CREATE_FEATURES_TABLE_SQL)
+
+    print("[INFO] Creating unique index for deduplication...")
+    cursor.execute(CREATE_UNIQUE_INDEX_SQL)
+
+    cursor.close()
+    conn.close()
+    print("[INFO] Features database setup complete.")
+
+
+if __name__ == "__main__":
+    setup_features_database()
+
+----------------------------------------------------
+NOTES:
+----------------------------------------------------
+- Run ONCE before store_features.py, same as db_setup.py in Stage 1.
+- Uses FEATURES_TABLE_NAME already defined in config.py from Stage 1.
+
+
+====================================================
+FILE 5: store_features.py
+====================================================
+Purpose: Writes the aggregated GEX/DEX/VEX summary into the
+options_features table.
+
+----------------------------------------------------
+CODE:
+----------------------------------------------------
+
+# store_features.py
+
+import psycopg2
+from psycopg2.extras import execute_values
+from config import DB_CONFIG, FEATURES_TABLE_NAME
+
+
+def store_features_dataframe(df):
+    """
+    Inserts the aggregated features DataFrame into options_features table.
+    Skips duplicates using ON CONFLICT DO NOTHING.
+    """
+    if df.empty:
+        print("[INFO] No feature data to store.")
+        return
+
+    conn = psycopg2.connect(**DB_CONFIG)
+    cursor = conn.cursor()
+
+    columns = list(df.columns)
+    values = [tuple(row) for row in df.to_numpy()]
+
+    insert_sql = f"""
+    INSERT INTO {FEATURES_TABLE_NAME} ({', '.join(columns)})
+    VALUES %s
+    ON CONFLICT (ticker, expiration, fetched_at)
+    DO NOTHING;
+    """
+
+    execute_values(cursor, insert_sql, values)
+    conn.commit()
+
+    print(f"[INFO] Inserted {len(values)} feature rows.")
+
+    cursor.close()
+    conn.close()
+
+
+if __name__ == "__main__":
+    from load_raw_data import load_latest_raw_data
+    from greeks_calc import add_greeks_to_dataframe
+    from compute_exposures import compute_row_exposures, aggregate_exposures
+
+    raw_df = load_latest_raw_data()
+    with_greeks = add_greeks_to_dataframe(raw_df)
+    with_exposures = compute_row_exposures(with_greeks)
+    summary = aggregate_exposures(with_exposures)
+    store_features_dataframe(summary)
+
+----------------------------------------------------
+NOTES:
+----------------------------------------------------
+- This is the final step of Stage 2 — GEX/DEX/VEX now live in their own
+  table, ready for Stage 3 (business rules / labeling) and Stage 4
+  (model training).
+
+
+====================================================
+HOW TO RUN STAGE 2 END-TO-END
+====================================================
+1. Activate venv:             source quantdata/bin/activate
+2. Install dependency:        pip3 install py_vollib
+3. Run once:                  python3 features_db_setup.py
+4. Run pipeline:               python3 store_features.py
+5. Verify in DBeaver:          check options_features table for new rows
+
+====================================================
+END OF STAGE 2 CODE
+====================================================

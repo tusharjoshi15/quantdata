@@ -1,0 +1,109 @@
+<mxfile host="app.diagrams.net">
+  <diagram name="Stage 1 - Data Ingestion (v2)" id="stage1v2">
+    <mxGraphModel dx="797" dy="508" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="900" pageHeight="1100" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="S1" parent="1" style="shape=parallelogram;whiteSpace=wrap;html=1;fillColor=#dae8fc;" value="QuantData API&#xa;(api.quantdata.us)" vertex="1">
+          <mxGeometry height="60" width="180" x="100" y="100" as="geometry" />
+        </mxCell>
+        <mxCell id="S2" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;" value="API Key Manager&#xa;(python-dotenv / keyring)" vertex="1">
+          <mxGeometry height="60" width="180" x="100" y="240" as="geometry" />
+        </mxCell>
+        <mxCell id="S3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;" value="Scheduled Poller&#xa;(cron / Apache Airflow)" vertex="1">
+          <mxGeometry height="60" width="180" x="100" y="380" as="geometry" />
+        </mxCell>
+        <mxCell id="S4" parent="1" style="rhombus;whiteSpace=wrap;html=1;fillColor=#ffe6cc;" value="Rate Limiter&#xa;(Python token-bucket script)" vertex="1">
+          <mxGeometry height="80" width="180" x="100" y="520" as="geometry" />
+        </mxCell>
+        <mxCell id="S5" parent="1" style="rhombus;whiteSpace=wrap;html=1;fillColor=#ffe6cc;" value="Validation &amp; Error Handling&#xa;(Python + Pydantic)" vertex="1">
+          <mxGeometry height="90" width="180" x="100" y="660" as="geometry" />
+        </mxCell>
+        <mxCell id="S6" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#d5e8d4;" value="Data Normalization&#xa;(Python + pandas)" vertex="1">
+          <mxGeometry height="60" width="180" x="100" y="830" as="geometry" />
+        </mxCell>
+        <mxCell id="S7" parent="1" style="shape=cylinder3;whiteSpace=wrap;html=1;fillColor=#dae8fc;" value="&lt;div&gt;&lt;br&gt;&lt;/div&gt;TimescaleDB Write&lt;br&gt;(PostgreSQL extension)" vertex="1">
+          <mxGeometry height="80" width="160" x="110" y="1000" as="geometry" />
+        </mxCell>
+        <mxCell id="S8" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f8cecc;" value="Retry / Failure Queue&#xa;(Redis list-based queue)" vertex="1">
+          <mxGeometry height="90" width="180" x="490" y="670" as="geometry" />
+        </mxCell>
+        <mxCell id="S9" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#d5e8d4;" value="Deduplication / Backfill&#xa;(SQL upsert - ON CONFLICT)" vertex="1">
+          <mxGeometry height="60" width="180" x="490" y="840" as="geometry" />
+        </mxCell>
+        <mxCell id="S10" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;" value="Logging / Monitoring&#xa;(Grafana + Loki)" vertex="1">
+          <mxGeometry height="60" width="180" x="490" y="1010" as="geometry" />
+        </mxCell>
+        <mxCell id="e1" edge="1" parent="1" source="S2" style="edgeStyle=orthogonalEdgeStyle;html=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" target="S3" value="auth token">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e2" edge="1" parent="1" source="S3" style="edgeStyle=orthogonalEdgeStyle;html=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" target="S4">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="bQfsAC6ZvgKIf8-56euh-1" connectable="0" parent="e2" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="Check before firing" vertex="1">
+          <mxGeometry relative="1" x="-0.271" y="-1" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e4" edge="1" parent="1" source="S5" style="edgeStyle=orthogonalEdgeStyle;html=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" target="S6" value="on success -&gt; normalize">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e6" edge="1" parent="1" source="S9" style="edgeStyle=orthogonalEdgeStyle;html=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" target="S7" value="cleaned + deduped write">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e3" edge="1" parent="1" source="S4" style="edgeStyle=orthogonalEdgeStyle;html=1;dashed=1;exitX=0;exitY=0.5;entryX=0;entryY=0.5;" target="S1" value="approved request">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_resp" edge="1" parent="1" source="S1" style="edgeStyle=orthogonalEdgeStyle;html=1;exitX=1;exitY=0.5;entryX=1;entryY=0;entryDx=0;entryDy=0;" target="S5" value="API response">
+          <mxGeometry relative="1" x="0.1469" as="geometry">
+            <mxPoint as="offset" />
+            <Array as="points">
+              <mxPoint x="330" y="130" />
+              <mxPoint x="330" y="683" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="bQfsAC6ZvgKIf8-56euh-2" connectable="0" parent="e_resp" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="API response" vertex="1">
+          <mxGeometry relative="1" x="-0.653" y="1" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e5" edge="1" parent="1" source="S5" style="edgeStyle=orthogonalEdgeStyle;html=1;exitX=1;exitY=0.5;" value="on failure">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="385" y="705" />
+              <mxPoint x="385" y="710" />
+              <mxPoint x="490" y="710" />
+            </Array>
+            <mxPoint x="490" y="710" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e7" edge="1" parent="1" source="S6" style="edgeStyle=orthogonalEdgeStyle;html=1;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" target="S9" value="trigger dedup check">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e9" edge="1" parent="1" source="S7" style="edgeStyle=orthogonalEdgeStyle;html=1;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" target="S10" value="write confirmation">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="bQfsAC6ZvgKIf8-56euh-3" edge="1" parent="1" source="S8" style="endArrow=classic;html=1;rounded=1;dashed=1;entryX=0.979;entryY=0.492;entryDx=0;entryDy=0;entryPerimeter=0;curved=0;" target="S3" value="">
+          <mxGeometry height="50" relative="1" width="50" as="geometry">
+            <Array as="points">
+              <mxPoint x="580" y="410" />
+              <mxPoint x="460" y="410" />
+              <mxPoint x="320" y="410" />
+            </Array>
+            <mxPoint x="310" y="730" as="sourcePoint" />
+            <mxPoint x="580" y="540" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="bQfsAC6ZvgKIf8-56euh-4" connectable="0" parent="bQfsAC6ZvgKIf8-56euh-3" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];" value="Retry Attempt" vertex="1">
+          <mxGeometry relative="1" x="-0.373" y="-1" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="bQfsAC6ZvgKIf8-56euh-6" parent="1" style="rounded=1;whiteSpace=wrap;html=1;" value="Data Ingestion Stage 1 architecture - draft#1" vertex="1">
+          <mxGeometry height="60" width="310" x="330" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

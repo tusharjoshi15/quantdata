@@ -1,0 +1,55 @@
+STAGE 1 — DATA INGESTION & STORAGE (CORRECTED)
+Draw.io Reference Table
+
+Coordinate system: mirrors draw.io canvas (x = right, y = down)
+Main flow: fixed X = 100, Y increases downward in steps of 140
+Branches: same Y as their trigger box, offset X = +240 (to the right)
+
+Shape legend:
+- Parallelogram = External Input/Output (API)
+- Rounded Rectangle = Scheduled Job
+- Diamond = Decision point
+- Rectangle = Process
+- Cylinder = Database/Storage
+
+MAIN FLOW (fixed X = 100, Y increases top to bottom)
+
+| Box ID | Label                         | Type              | X   | Y   | Exact Tool/Software                        |
+|--------|-------------------------------|-------------------|-----|-----|----------------------------------------------|
+| S1-1   | QuantData API                 | Parallelogram     | 100 | 100 | QuantData REST API (api.quantdata.us)        |
+| S1-2   | API Key Manager               | Rectangle         | 100 | 240 | python-dotenv (.env file) or keyring         |
+| S1-3   | Scheduled Poller              | Rounded Rectangle | 100 | 380 | cron (macOS launchd) or Apache Airflow       |
+| S1-4   | Rate Limiter                  | Diamond           | 100 | 520 | Python token-bucket logic (custom script)    |
+| S1-5   | Validation & Error Handling   | Diamond           | 100 | 660 | Python + Pydantic (schema validation)        |
+| S1-6   | Data Normalization            | Rectangle         | 100 | 800 | Python + pandas                              |
+| S1-7   | TimescaleDB Write             | Cylinder          | 100 | 940 | TimescaleDB (PostgreSQL extension)           |
+
+SIDE BRANCHES (same Y as trigger box, X = 340)
+
+| Box ID | Label                         | Type          | X   | Y   | Exact Tool/Software                    | Triggered by |
+|--------|-------------------------------|---------------|-----|-----|------------------------------------------|--------------|
+| S1-8   | Retry / Failure Queue         | Rectangle     | 340 | 660 | Redis (list-based queue)                 | S1-5 (on failure) |
+| S1-9   | Deduplication / Backfill      | Rectangle     | 340 | 800 | SQL upsert (ON CONFLICT) in TimescaleDB  | S1-6 (post-normalize) |
+| S1-10  | Logging / Monitoring          | Rectangle     | 340 | 940 | Grafana + Loki (or plain Python logging) | S1-7 (on write) |
+
+CONNECTIONS (ARROWS)
+
+| From   | To     | Label                    | Direction        |
+|--------|--------|--------------------------|------------------|
+| S1-2   | S1-3   | provides auth token      | downward (main)  |
+| S1-3   | S1-4   | check before firing      | downward (main)  |
+| S1-4   | S1-1   | approved request         | upward (loop back to API) |
+| S1-1   | S1-5   | API response             | downward (main)  |
+| S1-5   | S1-8   | on failure -> retry      | sideways (right) |
+| S1-8   | S1-3   | retry attempt            | loop back up to poller |
+| S1-5   | S1-6   | on success -> normalize  | downward (main)  |
+| S1-6   | S1-9   | trigger dedup check      | sideways (right) |
+| S1-9   | S1-7   | cleaned + deduped write  | downward (main)  |
+| S1-7   | S1-10  | write confirmation       | sideways (right) |
+
+NOTES
+- Main pipeline flows strictly top-to-bottom at X=100 — easy to trace visually.
+- Every side-branch (retry, dedup, logging) sits at the SAME Y as the step that triggers it, so it reads left-to-right at that row instead of drifting downward.
+- Loop-back arrows (S1-4→S1-1, S1-8→S1-3) go visually upward — this is intentional since they represent feedback, not new stages.
+- This feeds into Stage 2 (Feature Engineering) from S1-7 (TimescaleDB).
+- Cost: only QuantData API subscription is paid. All other tools (cron/Airflow, Redis, TimescaleDB, Grafana/Loki, pandas, Pydantic) are free and open-source.

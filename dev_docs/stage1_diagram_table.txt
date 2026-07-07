@@ -1,0 +1,50 @@
+STAGE 1 — DATA INGESTION & STORAGE
+Draw.io Reference Table
+
+Coordinate system: mirrors draw.io canvas (x right, y down)
+Grid spacing: 160px horizontal, 140px vertical
+
+Shape legend:
+- Parallelogram = External Input/Output (API)
+- Rounded Rectangle = Scheduled Job
+- Diamond = Decision point
+- Rectangle = Process
+- Cylinder = Database/Storage
+
+BOXES
+
+| Box ID | Label                        | Type              | X   | Y   | Notes                                       |
+|--------|------------------------------|-------------------|-----|-----|----------------------------------------------|
+| S1-1   | QuantData API                | Parallelogram     | 100 | 100 | External source, 240 req/min limit           |
+| S1-2   | Auth / API Key Manager       | Rectangle         | 100 | 240 | Stores/rotates API key securely              |
+| S1-3   | Scheduled Poller             | Rounded Rectangle | 100 | 380 | Cron job, respects rate limit                |
+| S1-4   | Rate Limiter                 | Diamond           | 100 | 520 | Checks calls/min before firing request       |
+| S1-5   | Validation & Error Handling  | Diamond           | 100 | 660 | Checks response structure/integrity          |
+| S1-6   | Retry / Failure Queue        | Rectangle         | 320 | 660 | Redis-based, only on validation failure      |
+| S1-7   | Data Normalization           | Rectangle         | 100 | 800 | Raw JSON -> structured schema                |
+| S1-8   | Deduplication / Backfill     | Rectangle         | 320 | 800 | Prevents duplicate rows, fills gaps          |
+| S1-9   | TimescaleDB (Storage)        | Cylinder          | 100 | 940 | Time-series historical + live data           |
+| S1-10  | Logging / Monitoring         | Rectangle         | 320 | 940 | Tracks errors, latency, success rate         |
+
+CONNECTIONS (ARROWS)
+
+| From  | To    | Label                     |
+|-------|-------|---------------------------|
+| S1-2  | S1-3  | Provides auth token       |
+| S1-3  | S1-4  | Check before firing       |
+| S1-4  | S1-1  | Approved request          |
+| S1-1  | S1-5  | API response              |
+| S1-5  | S1-6  | On failure -> retry       |
+| S1-6  | S1-3  | Retry attempt             |
+| S1-5  | S1-7  | On success -> normalize   |
+| S1-7  | S1-8  | Cleaned data              |
+| S1-8  | S1-9  | Final write               |
+| S1-3  | S1-10 | Poller logs               |
+| S1-5  | S1-10 | Validation logs           |
+| S1-9  | S1-10 | Storage write logs        |
+
+NOTES
+- This zooms into B1-B6 from the overall architecture diagram.
+- S1-9 (TimescaleDB) feeds into Stage 2 (Feature Engineering).
+- Tools: Python (httpx), cron/Airflow, Redis (optional), TimescaleDB, Grafana (optional).
+- All free/open-source except the QuantData API subscription itself.

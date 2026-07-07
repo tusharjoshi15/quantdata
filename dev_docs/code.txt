@@ -1,0 +1,449 @@
+====================================================
+STAGE 1 — DATA INGESTION & STORAGE (yfinance version)
+====================================================
+Progress: 6 / 6 files complete
+
+Order of files:
+1. config.py
+2. fetch_data.py
+3. validate.py
+4. normalize.py
+5. db_setup.py
+6. store_data.py
+
+====================================================
+FILE 1: config.py
+====================================================
+Purpose: Central place for settings, tickers list, DB connection info.
+No API key needed for yfinance.
+
+----------------------------------------------------
+CODE:
+----------------------------------------------------
+
+# config.py
+
+# List of tickers to track (start small, expand later)
+TICKERS = ["AAPL", "TSLA", "SPY"]
+
+# How often to poll (in seconds) - respect Yahoo's informal rate limits
+POLL_INTERVAL_SECONDS = 60
+
+# Delay between individual requests to avoid hammering Yahoo
+REQUEST_DELAY_SECONDS = 1.5
+
+# TimescaleDB / PostgreSQL connection settings
+DB_CONFIG = {
+    "host": "localhost",
+    "port": 5432,
+    "dbname": "quantdata_db",
+    "user": "your_db_user",
+    "password": "your_db_password"
+}
+
+# Table name for storing raw options data
+RAW_TABLE_NAME = "options_raw"
+
+# Table name for normalized/feature data (used later in Stage 2)
+FEATURES_TABLE_NAME = "options_features"
+
+----------------------------------------------------
+NOTES:
+----------------------------------------------------
+- Update DB_CONFIG once TimescaleDB is installed and a database is created.
+- TICKERS list can grow once pipeline is validated end-to-end.
+- This file has NO logic, just constants — imported by all other files.
+
+
+====================================================
+FILE 2: fetch_data.py
+====================================================
+Purpose: Pull option chain data for each ticker using yfinance.
+This replaces the "Scheduled Poller + Rate Limiter" stage boxes.
+
+----------------------------------------------------
+CODE:
+----------------------------------------------------
+
+# fetch_data.py
+
+import time
+import yfinance as yf
+from config import TICKERS, REQUEST_DELAY_SECONDS
+
+
+def fetch_option_chain(ticker_symbol):
+    """
+    Fetches the full option chain (calls + puts) for a given ticker
+    across all available expiration dates.
+    Returns a list of dicts, one per expiration date.
+    """
+    ticker = yf.Ticker(ticker_symbol)
+    all_data = []
+
+    try:
+        expirations = ticker.options  # list of expiration date strings
+    except Exception as e:
+        print(f"[ERROR] Could not fetch expirations for {ticker_symbol}: {e}")
+        return all_data
+
+    for exp_date in expirations:
+        try:
+            chain = ticker.option_chain(exp_date)
+            all_data.append({
+                "ticker": ticker_symbol,
+                "expiration": exp_date,
+                "calls": chain.calls,
+                "puts": chain.puts,
+                "spot_price": ticker.history(period="1d")["Close"].iloc[-1]
+            })
+        except Exception as e:
+            print(f"[ERROR] Failed fetching {ticker_symbol} {exp_date}: {e}")
+        time.sleep(REQUEST_DELAY_SECONDS)  # avoid hammering Yahoo
+
+    return all_data
+
+
+def fetch_all_tickers():
+    """
+    Loops through all tickers in config.py and fetches their option chains.
+    Returns a dict: { ticker: [ {expiration, calls, puts, spot_price}, ... ] }
+    """
+    results = {}
+    for symbol in TICKERS:
+        print(f"[INFO] Fetching {symbol}...")
+        results[symbol] = fetch_option_chain(symbol)
+    return results
+
+
+if __name__ == "__main__":
+    data = fetch_all_tickers()
+    print(f"[INFO] Fetched data for {len(data)} tickers.")
+
+----------------------------------------------------
+NOTES:
+----------------------------------------------------
+- ticker.options gives available expiration dates (yfinance quirk).
+- Spot price pulled separately via ticker.history() — needed later for GEX/DEX calc.
+- REQUEST_DELAY_SECONDS prevents Yahoo from throttling/blocking you.
+
+
+====================================================
+FILE 3: validate.py
+====================================================
+Purpose: Check that fetched data isn't broken/empty before processing.
+This replaces the "Validation & Error Handling" diamond box.
+
+----------------------------------------------------
+CODE:
+----------------------------------------------------
+
+# validate.py
+
+import pandas as pd
+
+
+def validate_option_chain_entry(entry):
+    """
+    Validates a single expiration-date entry from fetch_data.py.
+    Returns True if valid, False if it should be skipped/retried.
+    """
+    required_keys = ["ticker", "expiration", "calls", "puts", "spot_price"]
+
+    for key in required_keys:
+        if key not in entry:
+            print(f"[VALIDATION FAIL] Missing key: {key}")
+            return False
+
+    if not isinstance(entry["calls"], pd.DataFrame) or entry["calls"].empty:
+        print(f"[VALIDATION FAIL] Empty calls data for {entry['ticker']} {entry['expiration']}")
+        return False
+
+    if not isinstance(entry["puts"], pd.DataFrame) or entry["puts"].empty:
+        print(f"[VALIDATION FAIL] Empty puts data for {entry['ticker']} {entry['expiration']}")
+        return False
+
+    if entry["spot_price"] is None or entry["spot_price"] <= 0:
+        print(f"[VALIDATION FAIL] Invalid spot price for {entry['ticker']}")
+        return False
+
+    return True
+
+
+def validate_all(fetched_data):
+    """
+    Takes the dict from fetch_all_tickers() and filters out invalid entries.
+    Returns a cleaned dict with only valid entries, plus a list of failures.
+    """
+    valid_data = {}
+    failures = []
+
+    for ticker, entries in fetched_data.items():
+        valid_entries = []
+        for entry in entries:
+            if validate_option_chain_entry(entry):
+                valid_entries.append(entry)
+            else:
+                failures.append((ticker, entry.get("expiration", "unknown")))
+        valid_data[ticker] = valid_entries
+
+    return valid_data, failures
+
+
+if __name__ == "__main__":
+    from fetch_data import fetch_all_tickers
+    raw_data = fetch_all_tickers()
+    clean_data, failed = validate_all(raw_data)
+    print(f"[INFO] Valid entries: {sum(len(v) for v in clean_data.values())}")
+    print(f"[INFO] Failed entries: {len(failed)}")
+
+----------------------------------------------------
+NOTES:
+----------------------------------------------------
+- Failures list can later be wired into a retry queue (Redis) if needed.
+- Keep validation strict early on — bad data corrupts feature engineering later.
+
+
+====================================================
+FILE 4: normalize.py
+====================================================
+Purpose: Flatten raw calls/puts DataFrames into one clean, unified schema
+ready for database storage.
+
+----------------------------------------------------
+CODE:
+----------------------------------------------------
+
+# normalize.py
+
+import pandas as pd
+
+
+def normalize_entry(entry):
+    """
+    Converts one validated entry (calls + puts DataFrames) into a single
+    unified DataFrame with a consistent schema.
+    """
+    calls = entry["calls"].copy()
+    puts = entry["puts"].copy()
+
+    calls["option_type"] = "call"
+    puts["option_type"] = "put"
+
+    combined = pd.concat([calls, puts], ignore_index=True)
+
+    # Add context columns
+    combined["ticker"] = entry["ticker"]
+    combined["expiration"] = entry["expiration"]
+    combined["spot_price"] = entry["spot_price"]
+    combined["fetched_at"] = pd.Timestamp.utcnow()
+
+    # Keep only relevant columns (adjust as needed)
+    keep_cols = [
+        "ticker", "expiration", "option_type", "strike",
+        "lastPrice", "bid", "ask", "volume", "openInterest",
+        "impliedVolatility", "spot_price", "fetched_at"
+    ]
+    combined = combined[[c for c in keep_cols if c in combined.columns]]
+
+    return combined
+
+
+def normalize_all(valid_data):
+    """
+    Takes cleaned dict from validate_all() and returns one big DataFrame
+    ready for storage.
+    """
+    all_frames = []
+    for ticker, entries in valid_data.items():
+        for entry in entries:
+            normalized = normalize_entry(entry)
+            all_frames.append(normalized)
+
+    if not all_frames:
+        return pd.DataFrame()
+
+    return pd.concat(all_frames, ignore_index=True)
+
+
+if __name__ == "__main__":
+    from fetch_data import fetch_all_tickers
+    from validate import validate_all
+
+    raw_data = fetch_all_tickers()
+    clean_data, failed = validate_all(raw_data)
+    final_df = normalize_all(clean_data)
+    print(final_df.head())
+    print(f"[INFO] Total rows normalized: {len(final_df)}")
+
+----------------------------------------------------
+NOTES:
+----------------------------------------------------
+- Column names (lastPrice, openInterest, etc.) match yfinance's raw output.
+- fetched_at timestamp is critical for time-series storage in TimescaleDB.
+- This unified schema is what gets written to the database in store_data.py.
+
+
+====================================================
+FILE 5: db_setup.py
+====================================================
+Purpose: One-time script to create the TimescaleDB database, table,
+and hypertable (time-series optimization).
+
+----------------------------------------------------
+CODE:
+----------------------------------------------------
+
+# db_setup.py
+
+import psycopg2
+from config import DB_CONFIG, RAW_TABLE_NAME
+
+
+CREATE_TABLE_SQL = f"""
+CREATE TABLE IF NOT EXISTS {RAW_TABLE_NAME} (
+    id SERIAL,
+    ticker TEXT NOT NULL,
+    expiration DATE NOT NULL,
+    option_type TEXT NOT NULL,
+    strike NUMERIC,
+    lastPrice NUMERIC,
+    bid NUMERIC,
+    ask NUMERIC,
+    volume NUMERIC,
+    openInterest NUMERIC,
+    impliedVolatility NUMERIC,
+    spot_price NUMERIC,
+    fetched_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (id, fetched_at)
+);
+"""
+
+CREATE_HYPERTABLE_SQL = f"""
+SELECT create_hypertable('{RAW_TABLE_NAME}', 'fetched_at', if_not_exists => TRUE);
+"""
+
+CREATE_UNIQUE_INDEX_SQL = f"""
+CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_option_row
+ON {RAW_TABLE_NAME} (ticker, expiration, option_type, strike, fetched_at);
+"""
+
+
+def setup_database():
+    conn = psycopg2.connect(**DB_CONFIG)
+    conn.autocommit = True
+    cursor = conn.cursor()
+
+    print("[INFO] Creating table if not exists...")
+    cursor.execute(CREATE_TABLE_SQL)
+
+    print("[INFO] Enabling TimescaleDB hypertable...")
+    try:
+        cursor.execute(CREATE_HYPERTABLE_SQL)
+    except Exception as e:
+        print(f"[WARN] Hypertable creation skipped or already exists: {e}")
+
+    print("[INFO] Creating unique index for deduplication...")
+    cursor.execute(CREATE_UNIQUE_INDEX_SQL)
+
+    cursor.close()
+    conn.close()
+    print("[INFO] Database setup complete.")
+
+
+if __name__ == "__main__":
+    setup_database()
+
+----------------------------------------------------
+NOTES:
+----------------------------------------------------
+- Requires: pip install psycopg2-binary
+- Requires TimescaleDB extension enabled on your PostgreSQL database
+  (run once in psql: CREATE EXTENSION IF NOT EXISTS timescaledb;)
+- Run this file ONCE before using store_data.py.
+- The unique index prevents duplicate rows (handles Stage 1's dedup logic).
+
+
+====================================================
+FILE 6: store_data.py
+====================================================
+Purpose: Write the normalized DataFrame into TimescaleDB, safely
+handling duplicates (upsert logic).
+
+----------------------------------------------------
+CODE:
+----------------------------------------------------
+
+# store_data.py
+
+import psycopg2
+from psycopg2.extras import execute_values
+from config import DB_CONFIG, RAW_TABLE_NAME
+
+
+def store_dataframe(df):
+    """
+    Inserts a normalized DataFrame into TimescaleDB.
+    Uses ON CONFLICT DO NOTHING to skip duplicate rows
+    (based on the unique index created in db_setup.py).
+    """
+    if df.empty:
+        print("[INFO] No data to store.")
+        return
+
+    conn = psycopg2.connect(**DB_CONFIG)
+    cursor = conn.cursor()
+
+    columns = list(df.columns)
+    values = [tuple(row) for row in df.to_numpy()]
+
+    insert_sql = f"""
+    INSERT INTO {RAW_TABLE_NAME} ({', '.join(columns)})
+    VALUES %s
+    ON CONFLICT (ticker, expiration, option_type, strike, fetched_at)
+    DO NOTHING;
+    """
+
+    execute_values(cursor, insert_sql, values)
+    conn.commit()
+
+    print(f"[INFO] Inserted {len(values)} rows (duplicates skipped automatically).")
+
+    cursor.close()
+    conn.close()
+
+
+if __name__ == "__main__":
+    from fetch_data import fetch_all_tickers
+    from validate import validate_all
+    from normalize import normalize_all
+
+    raw_data = fetch_all_tickers()
+    clean_data, failed = validate_all(raw_data)
+    final_df = normalize_all(clean_data)
+    store_dataframe(final_df)
+
+----------------------------------------------------
+NOTES:
+----------------------------------------------------
+- execute_values() batches the insert for performance (fast even with
+  thousands of rows).
+- ON CONFLICT DO NOTHING relies on the unique index from db_setup.py —
+  this is your deduplication logic in action.
+- This is the final step of Stage 1 — data now lives safely in TimescaleDB,
+  ready for Stage 2 (Feature Engineering).
+
+
+====================================================
+HOW TO RUN STAGE 1 END-TO-END
+====================================================
+1. Activate venv:            source quantdata/bin/activate
+2. Install dependencies:     pip3 install yfinance pandas psycopg2-binary
+3. Install TimescaleDB (Homebrew or Docker) if not done yet
+4. Run once:                 python3 db_setup.py
+5. Run pipeline:              python3 store_data.py
+6. (Later) Automate with cron/Airflow to run store_data.py on schedule
+
+====================================================
+END OF STAGE 1 CODE
+====================================================
